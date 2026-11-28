@@ -23,6 +23,8 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "ping.h"
+#include "udp_transfer.h"
+#include "commands.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -121,6 +123,8 @@ int main(void)
   /* USER CODE BEGIN 2 */
   /* Must come after MX_LWIP_Init(): it creates a PCB, which needs lwIP running. */
   ping_init();
+  udp_transfer_init();
+  commands_init();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -154,7 +158,8 @@ int main(void)
      * in the interrupt keeps the interrupt short and never calls lwIP from it. */
     if(LED_command == flag_ON){
     		HAL_UART_Transmit(&huart3,message_Flag_ON, sizeof(message_Flag_ON)-1,10);
-    		ping_start();  /* board starts pinging the PC */
+    		udp_send_ON();
+    		ping_start();
     		LED_command = flag_Idle;
     }
     else if (LED_command == flag_OFF){
