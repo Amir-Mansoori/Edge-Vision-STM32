@@ -13,7 +13,8 @@ static cmd_entry cmd_entries[] = {
 		{"LED ON", cmd_led_on},
 		{"LED OFF", cmd_led_off},
 		{"PING START", cmd_ping_start},
-		{"PING STOP", cmd_ping_stop}
+		{"PING STOP", cmd_ping_stop},
+		{"UDP SEND", cmd_udp_send}
 };
 
 static void reply(const char *text){
@@ -46,6 +47,12 @@ void commands_execute(const char *line){
 		}
 
 	}
+}
+
+
+void cmd_udp_send(const char *args){
+	(void) args;
+	udp_send_ON();
 }
 
 void cmd_led_on(const char *args){
