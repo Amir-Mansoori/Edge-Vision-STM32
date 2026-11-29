@@ -70,19 +70,6 @@ static void MX_USB_OTG_FS_PCD_Init(void);
 /* USER CODE BEGIN 0 */
 /* One-byte receive buffer for the interrupt-driven UART RX. */
 
-
-/* Command decoded from the UART: set in the RX interrupt, handled in the main loop. */
-typedef enum command{
-	flag_Idle,
-	flag_ON,
-	flag_OFF,
-	flag_ERROR
-} command;
-
-/* it should be declared volatile: "volatile command LED_command = flag_Idle;". Otherwise the
- * compiler may keep it in a register and the main loop could miss the change. */
-volatile command LED_command = flag_Idle;
-// volatile bool flag_ON,flag_ERROR = false;
 /* USER CODE END 0 */
 
 /**
@@ -130,19 +117,6 @@ int main(void)
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-  /* Texts sent back to the PC app over UART3. */
-   const uint8_t message_dma[] = "DMA LED1 is OFF\r\n";
-   const uint8_t message_OFF[] = "LED is OFF\r\n";
-   const uint8_t message_Flag_ON[] = "LED1 is ON\r\n";
-   const uint8_t message_Flag_OFF[] = "LED1 is OFF\r\n";
-   const uint8_t message_Flag_ERROR[] = "Wrong command!\r\n";
-   const uint8_t message_Rbuf_Empty[] = "Ring Buffer Empty!\r\n";
-   const uint8_t message_Rbuf_Full[] = "Ring Buffer Full!\r\n";
-   const uint8_t message_Rbuf_Error[] = "Ring Buffer Error!\r\n";
-   char message_Rbuf_Data[60];
-
-
-   HAL_StatusTypeDef status;
    uart_rx_init();
 
   while (1)
@@ -155,29 +129,7 @@ int main(void)
     /* USER CODE BEGIN 3 */
 	  uart_rx_process();
 	  MX_LWIP_Process();
-    ping_poll();
-
-    /* Handle the command decoded by the UART interrupt. Doing the work here and not
-     * in the interrupt keeps the interrupt short and never calls lwIP from it. */
-    if(LED_command == flag_ON){
-    		HAL_UART_Transmit(&huart3,message_Flag_ON, sizeof(message_Flag_ON)-1,10);
-    		udp_send_ON();
-    		ping_start();
-    		LED_command = flag_Idle;
-    }
-    else if (LED_command == flag_OFF){
-    /* DMA transmit: returns at once, the hardware sends the bytes in the background. */
-		status = HAL_UART_Transmit_DMA(&huart3,message_dma, sizeof(message_dma)-1);
-    ping_stop(); /* board stops pinging */
-		   if (status == HAL_ERROR) {
-			  Error_Handler();
-		  }
-    		LED_command = flag_Idle;
-    }
-    if(LED_command == flag_ERROR){
-    		HAL_UART_Transmit(&huart3,message_Flag_ERROR, sizeof(message_Flag_ERROR)-1,10);
-    		LED_command = flag_Idle;
-    }
+	  ping_poll();
     }
   /* USER CODE END 3 */
 }
@@ -392,26 +344,6 @@ void UART_DMATransmitCplt(DMA_HandleTypeDef *hdma){
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart){
 	HAL_GPIO_TogglePin(GPIOB,LD3_Pin);
 }
-
-/* Called by HAL from the UART RX interrupt after each received byte.
- * Runs in interrupt context: only set the LED, store the command and re-arm
- * the reception. Anything slow or lwIP-related is left to the main loop. */
-//void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart){
-//	HAL_StatusTypeDef rstatus;
-//	if(rx_byte == '1'){
-//		HAL_GPIO_WritePin(GPIOB,LD1_Pin,GPIO_PIN_SET);
-//		LED_command = flag_ON;
-//  } else if (rx_byte == '0') {
-//		HAL_GPIO_WritePin(GPIOB,LD1_Pin,GPIO_PIN_RESET);
-//		LED_command = flag_OFF;
-//  } else{
-//	  LED_command = flag_ERROR;
-//  }
-//	rstatus = HAL_UART_Receive_IT(&huart3, &rx_byte,1);
-//	if (rstatus == HAL_ERROR) {
-//		Error_Handler();
-//	}
-//}
 
 /* USER CODE END 4 */
 

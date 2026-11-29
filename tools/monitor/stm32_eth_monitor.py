@@ -7,6 +7,9 @@ Monitors ICMP ping in both directions:
                   per event:   "PING seq=12 rtt=1 ms"   /   "PING seq=12 timeout"
   * PC -> Board : this app runs the system `ping` against the board's IP.
 
+UDP: the app listens on port 5005 (packets from the board are logged as
+"UDP RX") and can send a payload to the board's port 5006 ("UDP TX").
+
 UART protocol: one text command per line, terminated by "\n" (the firmware
 accepts "\r" or "\n").  The board answers with one text line per event.  The
 "UART Log" tab has a command line (Up/Down = history) and shows the lines sent
@@ -28,6 +31,7 @@ import serial.tools.list_ports
 
 from PySide6.QtCore import QPointF, QProcess, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
+from PySide6.QtNetwork import QHostAddress, QUdpSocket
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
     QLineEdit, QMainWindow, QPushButton, QTabWidget, QTextEdit,
@@ -57,6 +61,11 @@ CMD_BOARD_PING_START = "PING START"
 CMD_BOARD_PING_STOP = "PING STOP"
 CMD_LED_ON = "LED ON"
 CMD_LED_OFF = "LED OFF"
+CMD_UDP_SEND = "UDP SEND"    # asks the BOARD to send a UDP packet to the PC
+
+UDP_PC_PORT = 5005       # the PC listens here (the board sends to it)
+UDP_BOARD_PORT = 5006    # the board listens here (the PC sends to it)
+DEFAULT_UDP_PAYLOAD = "L1"
 COLOR_LED_ON = "#34D399"     # green
 COLOR_LED_OFF = "#F87171"    # red
 
@@ -107,6 +116,30 @@ def parse_ping_output(text):
                 return 0.5
             return float(m.group(2).replace(",", "."))
     return None
+
+
+def parse_udp_payload(text):
+    """Bytes to send from the payload field.
+
+    "hex: 01 02 ff"  (or "0x01 0x02") -> raw bytes;  anything else -> ASCII text.
+    Raises ValueError for bad hex.
+    """
+    text = text.strip()
+    low = text.lower()
+    if low.startswith("hex:"):
+        return bytes.fromhex(text[4:].replace("0x", " ").replace("0X", " "))
+    if low.startswith("0x"):
+        return bytes.fromhex(text.replace("0x", " ").replace("0X", " "))
+    return text.encode("ascii", errors="replace")
+
+
+def format_payload(data, limit=64):
+    """'01 01  |..|' : hex bytes, then the printable characters."""
+    shown = data[:limit]
+    hex_part = " ".join(f"{b:02X}" for b in shown)
+    text_part = "".join(chr(b) if 32 <= b < 127 else "." for b in shown)
+    more = f" ... (+{len(data) - limit} bytes)" if len(data) > limit else ""
+    return f"[{len(data)} B]  {hex_part}{more}  |{text_part}|"
 
 
 def rx_line_color(line):
@@ -373,9 +406,15 @@ class EthernetMonitorApp(QMainWindow):
         self.pc_process = None
         self.pc_running = False
 
+        # UDP: one socket, bound to UDP_PC_PORT, receives the board's packets and
+        # also sends the PC's packets to the board.
+        self.udp_socket = QUdpSocket(self)
+
         self.setup_ui()
         self.refresh_ports()
         self.set_connected(False)
+
+        self.start_udp_listener()
 
         # Poll incoming UART data
         self.timer = QTimer(self)
@@ -505,11 +544,38 @@ class EthernetMonitorApp(QMainWindow):
         control.addWidget(self.start_board_button, 0, 1)
         control.addWidget(self.stop_board_button, 0, 2)
 
+        # UDP, one row per direction (same idea as the two ping rows)
+        self.udp_send_button = QPushButton("Ask board to send UDP packet")
+        self.udp_send_button.setToolTip(
+            f"Sends '{CMD_UDP_SEND}' over the UART; the board then sends a UDP packet "
+            f"to the PC (port {UDP_PC_PORT})")
+        self.udp_send_button.clicked.connect(lambda: self.send_command(CMD_UDP_SEND))
+        self.udp_status = QLabel()
+
+        self.udp_payload_edit = QLineEdit(DEFAULT_UDP_PAYLOAD)
+        self.udp_payload_edit.setToolTip('Text, or bytes as "hex: 01 02 ff"')
+        self.udp_payload_edit.returnPressed.connect(self.send_udp_to_board)
+        self.udp_to_board_button = QPushButton("Send UDP to board")
+        self.udp_to_board_button.setToolTip(f"Sends the payload to the board IP, port {UDP_BOARD_PORT}")
+        self.udp_to_board_button.clicked.connect(self.send_udp_to_board)
+
         led_label = QLabel("LED")
         led_label.setStyleSheet("font-weight: bold;")
         control.addWidget(led_label, 2, 0)
         control.addWidget(self.led_button, 2, 1)
         control.addWidget(self.led_indicator, 2, 2)
+
+        udp_board_label = QLabel("UDP Board → PC")
+        udp_board_label.setStyleSheet(f"color: {COLOR_BOARD}; font-weight: bold;")
+        control.addWidget(udp_board_label, 3, 0)
+        control.addWidget(self.udp_send_button, 3, 1, 1, 2)
+        control.addWidget(self.udp_status, 3, 3, 1, 2)
+
+        udp_pc_label = QLabel("UDP PC → Board")
+        udp_pc_label.setStyleSheet(f"color: {COLOR_PC}; font-weight: bold;")
+        control.addWidget(udp_pc_label, 4, 0)
+        control.addWidget(self.udp_payload_edit, 4, 1)
+        control.addWidget(self.udp_to_board_button, 4, 2)
 
         self.ip_edit = QLineEdit(DEFAULT_BOARD_IP)
         self.ip_edit.setPlaceholderText("board IP")
@@ -580,6 +646,7 @@ class EthernetMonitorApp(QMainWindow):
         self.start_board_button.setEnabled(connected)
         self.stop_board_button.setEnabled(connected)
         self.led_button.setEnabled(connected)
+        self.udp_send_button.setEnabled(connected)
         self.cmd_edit.setEnabled(connected)
         self.cmd_send_button.setEnabled(connected)
 
@@ -645,7 +712,7 @@ class EthernetMonitorApp(QMainWindow):
         except serial.SerialException as error:
             self.log_line(f"TX error: {error}", COLOR_BAD)
             return False
-        self.log_line(command, COLOR_TX, tag="TX  →  ")
+        self.log_line(command, COLOR_TX, tag="UART TX →  ")
         return True
 
     def send_typed_command(self):
@@ -685,7 +752,7 @@ class EthernetMonitorApp(QMainWindow):
                 self.handle_line(line)
 
     def handle_line(self, line):
-        self.log_line(line, rx_line_color(line), tag="RX  ←  ")
+        self.log_line(line, rx_line_color(line), tag="UART RX ←  ")
 
         event = parse_board_line(line)
         if event is None:
@@ -717,6 +784,49 @@ class EthernetMonitorApp(QMainWindow):
     def toggle_led(self):
         """Ask for the opposite of the last state the board confirmed."""
         self.send_command(CMD_LED_OFF if self.led_state == "ON" else CMD_LED_ON)
+
+    # ---------------------------------------------------------------- UDP
+    def start_udp_listener(self):
+        if self.udp_socket.bind(QHostAddress.SpecialAddress.AnyIPv4, UDP_PC_PORT):
+            self.udp_socket.readyRead.connect(self.read_udp)
+            self.udp_status.setText(f"● listening on UDP {UDP_PC_PORT}")
+            self.udp_status.setStyleSheet(f"color: {COLOR_LED_ON};")
+        else:
+            self.udp_status.setText(f"● UDP {UDP_PC_PORT} unavailable")
+            self.udp_status.setStyleSheet(f"color: {COLOR_BAD};")
+            self.log_line(
+                f"Cannot listen on UDP port {UDP_PC_PORT}: {self.udp_socket.errorString()} "
+                "(is another program using it?)", COLOR_BAD)
+
+    def read_udp(self):
+        while self.udp_socket.hasPendingDatagrams():
+            datagram = self.udp_socket.receiveDatagram()
+            sender = datagram.senderAddress().toString()
+            if sender.startswith("::ffff:"):
+                sender = sender[7:]
+            self.log_line(
+                f"{format_payload(bytes(datagram.data()))}   from {sender}:{datagram.senderPort()}",
+                COLOR_BOARD, tag="UDP RX ←  ")
+
+    def send_udp_to_board(self):
+        ip = self.ip_edit.text().strip()
+        if not ip:
+            self.log_line("Enter the board IP first.", COLOR_WARN)
+            return
+        try:
+            payload = parse_udp_payload(self.udp_payload_edit.text())
+        except ValueError:
+            self.log_line('Bad payload. Use text, or hex like "hex: 01 02 ff".', COLOR_WARN)
+            return
+        if not payload:
+            self.log_line("Payload is empty.", COLOR_WARN)
+            return
+        sent = self.udp_socket.writeDatagram(payload, QHostAddress(ip), UDP_BOARD_PORT)
+        if sent == len(payload):
+            self.log_line(f"{format_payload(payload)}   to {ip}:{UDP_BOARD_PORT}",
+                          COLOR_TX, tag="UDP TX →  ")
+        else:
+            self.log_line(f"UDP send failed: {self.udp_socket.errorString()}", COLOR_BAD)
 
     # ----------------------------------------------------- PC -> board ping
     def start_pc_ping(self):
@@ -804,6 +914,7 @@ class EthernetMonitorApp(QMainWindow):
     def closeEvent(self, event):
         self.stop_pc_ping()
         self.disconnect_serial()
+        self.udp_socket.close()
         event.accept()
 
 
