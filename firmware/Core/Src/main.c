@@ -25,6 +25,8 @@
 #include "ping.h"
 #include "udp_transfer.h"
 #include "commands.h"
+#include "uart_rx.h"
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -67,8 +69,7 @@ static void MX_USB_OTG_FS_PCD_Init(void);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 /* One-byte receive buffer for the interrupt-driven UART RX. */
-uint8_t rx_buffer[2];
-uint8_t *rx_message = &rx_buffer[0];
+
 
 /* Command decoded from the UART: set in the RX interrupt, handled in the main loop. */
 typedef enum command{
@@ -135,14 +136,15 @@ int main(void)
    const uint8_t message_Flag_ON[] = "LED1 is ON\r\n";
    const uint8_t message_Flag_OFF[] = "LED1 is OFF\r\n";
    const uint8_t message_Flag_ERROR[] = "Wrong command!\r\n";
+   const uint8_t message_Rbuf_Empty[] = "Ring Buffer Empty!\r\n";
+   const uint8_t message_Rbuf_Full[] = "Ring Buffer Full!\r\n";
+   const uint8_t message_Rbuf_Error[] = "Ring Buffer Error!\r\n";
+   char message_Rbuf_Data[60];
+
 
    HAL_StatusTypeDef status;
-   
-   /* Arm the first 1-byte UART receive. The RX-complete callback re-arms it after each byte. */
-   status = HAL_UART_Receive_IT(&huart3,rx_message, 1);
-       if (status == HAL_ERROR) {
-   		  Error_Handler();
-       }
+   uart_rx_init();
+
   while (1)
   {
     /* USER CODE END WHILE */
@@ -151,6 +153,7 @@ int main(void)
     *  ping_poll() sends the periodic ping and reports timeouts. Long blocking calls
     *  in this loop would delay both. */
     /* USER CODE BEGIN 3 */
+	  uart_rx_process();
 	  MX_LWIP_Process();
     ping_poll();
 
@@ -393,22 +396,22 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart){
 /* Called by HAL from the UART RX interrupt after each received byte.
  * Runs in interrupt context: only set the LED, store the command and re-arm
  * the reception. Anything slow or lwIP-related is left to the main loop. */
-void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart){
-	HAL_StatusTypeDef rstatus;
-	if(*rx_message == '1'){
-		HAL_GPIO_WritePin(GPIOB,LD1_Pin,GPIO_PIN_SET);
-		LED_command = flag_ON;
-  } else if (*rx_message == '0') {
-		HAL_GPIO_WritePin(GPIOB,LD1_Pin,GPIO_PIN_RESET);
-		LED_command = flag_OFF;
-  } else{
-	  LED_command = flag_ERROR;
-  }
-  rstatus = HAL_UART_Receive_IT(&huart3, rx_message,1);
-  if (rstatus == HAL_ERROR) {
-	  Error_Handler();
-  }
-}
+//void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart){
+//	HAL_StatusTypeDef rstatus;
+//	if(rx_byte == '1'){
+//		HAL_GPIO_WritePin(GPIOB,LD1_Pin,GPIO_PIN_SET);
+//		LED_command = flag_ON;
+//  } else if (rx_byte == '0') {
+//		HAL_GPIO_WritePin(GPIOB,LD1_Pin,GPIO_PIN_RESET);
+//		LED_command = flag_OFF;
+//  } else{
+//	  LED_command = flag_ERROR;
+//  }
+//	rstatus = HAL_UART_Receive_IT(&huart3, &rx_byte,1);
+//	if (rstatus == HAL_ERROR) {
+//		Error_Handler();
+//	}
+//}
 
 /* USER CODE END 4 */
 

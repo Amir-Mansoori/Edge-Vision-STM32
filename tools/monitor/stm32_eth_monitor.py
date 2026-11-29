@@ -7,12 +7,15 @@ Monitors ICMP ping in both directions:
                   per event:   "PING seq=12 rtt=1 ms"   /   "PING seq=12 timeout"
   * PC -> Board : this app runs the system `ping` against the board's IP.
 
-The board's ping is started/stopped with the UART commands '1' / '0'
-(the firmware calls ping_start() / ping_stop() and switches the LED).
+UART protocol: one text command per line, terminated by "\n" (the firmware
+accepts "\r" or "\n").  The board answers with one text line per event.  The
+"UART Log" tab has a command line (Up/Down = history) and shows the lines sent
+(TX) and received (RX) in different colors.
 
 Requires:  pip install PySide6 pyserial
 """
 
+import html
 import platform
 import re
 import sys
@@ -45,6 +48,17 @@ COLOR_PC = "#60A5FA"
 COLOR_BAD = "#F87171"
 COLOR_WARN = "#FBBF24"
 COLOR_MUTED = "#929BAA"
+COLOR_TX = "#60A5FA"     # lines sent to the board in the UART log
+COLOR_RX = "#E5E7EB"     # lines received from the board
+
+# Text commands behind the ping buttons.  Change them here if the firmware
+# command names change.
+CMD_BOARD_PING_START = "PING START"
+CMD_BOARD_PING_STOP = "PING STOP"
+CMD_LED_ON = "LED ON"
+CMD_LED_OFF = "LED OFF"
+COLOR_LED_ON = "#34D399"     # green
+COLOR_LED_OFF = "#F87171"    # red
 
 
 # --------------------------------------------------------------------------
@@ -72,7 +86,7 @@ def parse_board_line(line):
         seq = int(m.group(1)) if m.group(1) else None
         return ("reply", seq, float(m.group(2)))
     m = _LED_RE.search(line)
-    if m:
+    if m and not line.lstrip().upper().startswith("RX:"):
         return ("led", m.group(1).upper())
     return None
 
@@ -93,6 +107,40 @@ def parse_ping_output(text):
                 return 0.5
             return float(m.group(2).replace(",", "."))
     return None
+
+
+def rx_line_color(line):
+    """Color of a received line in the log: errors red, OK green, rest normal."""
+    upper = line.lstrip().upper()
+    if upper.startswith("ERR"):
+        return COLOR_BAD
+    if upper.startswith("OK"):
+        return COLOR_BOARD
+    return COLOR_RX
+
+
+class HistoryLineEdit(QLineEdit):
+    """QLineEdit that recalls previously sent commands with Up / Down."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.history = []
+        self.pos = 0          # == len(history) means "the line being typed"
+
+    def remember(self, text):
+        if text and (not self.history or self.history[-1] != text):
+            self.history.append(text)
+        self.pos = len(self.history)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Up and self.history:
+            self.pos = max(0, self.pos - 1)
+            self.setText(self.history[self.pos])
+        elif event.key() == Qt.Key.Key_Down and self.history:
+            self.pos = min(len(self.history), self.pos + 1)
+            self.setText(self.history[self.pos] if self.pos < len(self.history) else "")
+        else:
+            super().keyPressEvent(event)
 
 
 class PingStats:
@@ -439,20 +487,29 @@ class EthernetMonitorApp(QMainWindow):
         control = QGridLayout(control_box)
 
         self.start_board_button = QPushButton("▶  Start board ping")
-        self.start_board_button.setToolTip("Sends '1': LED on, firmware starts pinging the PC")
-        self.start_board_button.clicked.connect(lambda: self.send_command("1"))
+        self.start_board_button.setToolTip(f"Sends '{CMD_BOARD_PING_START}': firmware starts pinging the PC")
+        self.start_board_button.clicked.connect(lambda: self.send_command(CMD_BOARD_PING_START))
         self.stop_board_button = QPushButton("■  Stop board ping")
-        self.stop_board_button.setToolTip("Sends '0': LED off, firmware stops pinging")
-        self.stop_board_button.clicked.connect(lambda: self.send_command("0"))
-        self.led_indicator = QLabel("● LED: UNKNOWN")
-        self.led_indicator.setStyleSheet(f"color: {COLOR_WARN}; font-weight: bold;")
+        self.stop_board_button.setToolTip(f"Sends '{CMD_BOARD_PING_STOP}': firmware stops pinging")
+        self.stop_board_button.clicked.connect(lambda: self.send_command(CMD_BOARD_PING_STOP))
+        self.led_state = None          # None = unknown, "ON" or "OFF" (confirmed by the board)
+        self.led_indicator = QLabel()
+        self.led_button = QPushButton("Turn LED ON")
+        self.led_button.setToolTip("Sends LED ON or LED OFF (the opposite of the last confirmed state)")
+        self.led_button.clicked.connect(self.toggle_led)
+        self.update_led(None)
 
         board_label = QLabel("Board → PC")
         board_label.setStyleSheet(f"color: {COLOR_BOARD}; font-weight: bold;")
         control.addWidget(board_label, 0, 0)
         control.addWidget(self.start_board_button, 0, 1)
         control.addWidget(self.stop_board_button, 0, 2)
-        control.addWidget(self.led_indicator, 0, 3)
+
+        led_label = QLabel("LED")
+        led_label.setStyleSheet("font-weight: bold;")
+        control.addWidget(led_label, 2, 0)
+        control.addWidget(self.led_button, 2, 1)
+        control.addWidget(self.led_indicator, 2, 2)
 
         self.ip_edit = QLineEdit(DEFAULT_BOARD_IP)
         self.ip_edit.setPlaceholderText("board IP")
@@ -492,8 +549,20 @@ class EthernetMonitorApp(QMainWindow):
         self.log.document().setMaximumBlockCount(2000)
         clear_button = QPushButton("Clear Log")
         clear_button.clicked.connect(self.log.clear)
+
+        # Command line: type a command, Enter sends it with "\n" appended
+        self.cmd_edit = HistoryLineEdit()
+        self.cmd_edit.setPlaceholderText("Command, e.g. LED ON   (Enter = send, Up/Down = history)")
+        self.cmd_edit.returnPressed.connect(self.send_typed_command)
+        self.cmd_send_button = QPushButton("Send")
+        self.cmd_send_button.clicked.connect(self.send_typed_command)
+        cmd_row = QHBoxLayout()
+        cmd_row.addWidget(self.cmd_edit, 1)
+        cmd_row.addWidget(self.cmd_send_button)
+        cmd_row.addWidget(clear_button)
+
         log_layout.addWidget(self.log)
-        log_layout.addWidget(clear_button)
+        log_layout.addLayout(cmd_row)
         self.tabs.addTab(log_tab, "UART Log")
 
         self.image_label = QLabel("Image / telemetry viewer\n\nNothing received yet.")
@@ -510,10 +579,18 @@ class EthernetMonitorApp(QMainWindow):
         self.port_combo.setEnabled(not connected)
         self.start_board_button.setEnabled(connected)
         self.stop_board_button.setEnabled(connected)
+        self.led_button.setEnabled(connected)
+        self.cmd_edit.setEnabled(connected)
+        self.cmd_send_button.setEnabled(connected)
 
     # ------------------------------------------------------------ logging
-    def log_line(self, text):
-        self.log.append(f"{datetime.now():%H:%M:%S}  {text}")
+    def log_line(self, text, color=COLOR_MUTED, tag=""):
+        """Append one line: grey timestamp, optional tag, then the text in `color`."""
+        stamp = f"{datetime.now():%H:%M:%S}"
+        self.log.append(
+            f'<span style="color:{COLOR_MUTED}">{stamp}&nbsp;&nbsp;{html.escape(tag)}</span>'
+            f'<span style="color:{color}">{html.escape(text)}</span>'
+        )
 
     # ------------------------------------------------------------- serial
     def refresh_ports(self):
@@ -551,17 +628,33 @@ class EthernetMonitorApp(QMainWindow):
         self.connection_status.setText("● Disconnected")
         self.connection_status.setStyleSheet(f"color: {COLOR_BAD};")
         self.set_connected(False)
+        self.update_led(None)
         if was_open:
             self.log_line("Disconnected.")
 
     def send_command(self, command):
+        """Send one command line (the "\\n" terminator is added here)."""
+        command = command.strip()
+        if not command:
+            return False
         if not (self.serial_port and self.serial_port.is_open):
-            return
+            self.log_line("Not connected.", COLOR_WARN)
+            return False
         try:
-            self.serial_port.write(command.encode("ascii"))
-            self.log_line(f"TX  →  {command}")
+            self.serial_port.write((command + "\n").encode("ascii", errors="replace"))
         except serial.SerialException as error:
-            self.log_line(f"TX error: {error}")
+            self.log_line(f"TX error: {error}", COLOR_BAD)
+            return False
+        self.log_line(command, COLOR_TX, tag="TX  →  ")
+        return True
+
+    def send_typed_command(self):
+        text = self.cmd_edit.text().strip()
+        if not text:
+            return
+        if self.send_command(text):
+            self.cmd_edit.remember(text)
+            self.cmd_edit.clear()
 
     def read_serial(self):
         if not (self.serial_port and self.serial_port.is_open):
@@ -592,7 +685,7 @@ class EthernetMonitorApp(QMainWindow):
                 self.handle_line(line)
 
     def handle_line(self, line):
-        self.log_line(f"RX  ←  {line}")
+        self.log_line(line, rx_line_color(line), tag="RX  ←  ")
 
         event = parse_board_line(line)
         if event is None:
@@ -607,12 +700,23 @@ class EthernetMonitorApp(QMainWindow):
             self.update_led(event[1])
 
     def update_led(self, state):
+        """state: "ON", "OFF" or None (unknown)."""
+        self.led_state = state
         if state == "ON":
-            self.led_indicator.setText("● LED: ON")
-            self.led_indicator.setStyleSheet("color: #34D399; font-weight: bold;")
+            text, color = "● LED: ON", COLOR_LED_ON
+            self.led_button.setText("Turn LED OFF")
+        elif state == "OFF":
+            text, color = "● LED: OFF", COLOR_LED_OFF
+            self.led_button.setText("Turn LED ON")
         else:
-            self.led_indicator.setText("● LED: OFF")
-            self.led_indicator.setStyleSheet(f"color: {COLOR_MUTED}; font-weight: bold;")
+            text, color = "● LED: UNKNOWN", COLOR_WARN
+            self.led_button.setText("Turn LED ON")
+        self.led_indicator.setText(text)
+        self.led_indicator.setStyleSheet(f"color: {color}; font-weight: bold;")
+
+    def toggle_led(self):
+        """Ask for the opposite of the last state the board confirmed."""
+        self.send_command(CMD_LED_OFF if self.led_state == "ON" else CMD_LED_ON)
 
     # ----------------------------------------------------- PC -> board ping
     def start_pc_ping(self):
