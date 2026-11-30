@@ -59,3 +59,9 @@ A 320x240 image (76800 bytes) is 75 chunks of 1024 bytes.
 4. `Chunk Index * CHUNK_SIZE + Payload Length` fits in the frame buffer.
 
 A packet that fails any check is dropped.
+
+## Memory Settings in STM32CubeMX
+MEM_SIZE = 16384 bytes (16 KB)
+## UDO Port settings for image transfer
+Firmware UDP port listening for images: UDP_IMG_PORT 5020
+PC port listening for images: UDP_DST_IMG_PORT 5021
