@@ -64,4 +64,5 @@ A packet that fails any check is dropped.
 MEM_SIZE = 16384 bytes (16 KB)
 ## UDP Port settings for image transfer
 Firmware UDP port listening for images: UDP_IMG_PORT 5020
+
 PC port listening for images: UDP_DST_IMG_PORT 5021
