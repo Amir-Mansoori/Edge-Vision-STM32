@@ -200,16 +200,6 @@ is an error.
 3. Press **Send image to board**.
 4. Expect a green result: `frame N: 16 chunks, 16384 B, ... ms - image matches the expected result`.
 5. A larger constant (for example 50) makes the brightness change obvious to the eye.
-
-Without a board, `fake_board.py` simulates the firmware (same ports, validation and saturating add):
-
-```
-python fake_board.py --add 10
-python fake_board.py --add 10 --drop 3,7      # simulate lost chunks
-```
-
 ### Result on the board
-
-
-- The echo path worked: 16 chunks, 16384 bytes, 32 ms (about 505 KB/s) with a 1 ms chunk pause.
+![Increasing Brightness of an image using Nucleo board](docs/image_add.png)
 
