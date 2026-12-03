@@ -35,7 +35,7 @@ void commands_init(void){
 }
 
 void udp_send_ON(void){
-	const u8_t data[2] = {1,1};
+	u8_t data[2] = {1,1};
 	udp_send_data(data,2);
 }
 
@@ -57,14 +57,12 @@ void cmd_udp_send(const char *args){
 
 void cmd_led_on(const char *args){
 	(void) args;
-	char msg[64];
 	HAL_GPIO_WritePin(GPIOB,LD1_Pin,GPIO_PIN_SET);
 	reply("OK LED ON");
 }
 
 void cmd_led_off(const char *args){
 	(void) args;
-	char msg[64];
 	HAL_GPIO_WritePin(GPIOB,LD1_Pin,GPIO_PIN_RESET);
 	reply("OK LED OFF");
 

@@ -24,6 +24,8 @@
 /* USER CODE BEGIN Includes */
 #include "ping.h"
 #include "udp_transfer.h"
+#include "image_protocol.h"
+#include "image_process.h"
 #include "commands.h"
 #include "uart_rx.h"
 #include <string.h>
@@ -113,6 +115,9 @@ int main(void)
   ping_init();
   udp_transfer_init();
   commands_init();
+  image_transfer_init();
+  image_proto_init();
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -122,14 +127,12 @@ int main(void)
   while (1)
   {
     /* USER CODE END WHILE */
-    /* Keep these two non-blocking and calling often: MX_LWIP_Process() moves received
-    *  frames into the stack (and therefore calls ping_recv()) and runs lwIP's timers;
-    *  ping_poll() sends the periodic ping and reports timeouts. Long blocking calls
-    *  in this loop would delay both. */
+
     /* USER CODE BEGIN 3 */
 	  uart_rx_process();
 	  MX_LWIP_Process();
 	  ping_poll();
+
     }
   /* USER CODE END 3 */
 }
