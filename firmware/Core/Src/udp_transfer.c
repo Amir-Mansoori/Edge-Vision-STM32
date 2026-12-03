@@ -11,7 +11,7 @@
 extern UART_HandleTypeDef huart3;
 static struct udp_pcb *s_udp_pcb;
 static ip_addr_t ip_host;
-static uint8_t udp_reply[UDP_RX_MAX];
+static uint8_t udp_rx_buf[UDP_RX_MAX];
 static int rx_udp_dropped = 0,  s_tx_errors = 0;
 static udp_rx_handler_t s_rx_handler = NULL;
 void udp_set_rx_handler(udp_rx_handler_t handler)
@@ -26,9 +26,9 @@ void udp_receive_data(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_a
 	u16_t len = 0;
 	if(ip_addr_cmp(addr, &ip_host)){
 		if(p->tot_len <= UDP_RX_MAX){
-			len = pbuf_copy_partial(p, udp_reply, p->tot_len,0);
+			len = pbuf_copy_partial(p, udp_rx_buf, p->tot_len,0);
 			if(s_rx_handler != NULL){
-				s_rx_handler(udp_reply, len);
+				s_rx_handler(udp_rx_buf, len);
 			}
 		}
 		else{

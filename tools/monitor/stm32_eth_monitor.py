@@ -21,6 +21,7 @@ Requires:  pip install PySide6 pyserial
 import html
 import platform
 import re
+import struct
 import sys
 import time
 from collections import deque
@@ -30,12 +31,12 @@ import serial
 import serial.tools.list_ports
 
 from PySide6.QtCore import QPointF, QProcess, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtNetwork import QHostAddress, QUdpSocket
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-    QLineEdit, QMainWindow, QPushButton, QTabWidget, QTextEdit,
-    QVBoxLayout, QWidget,
+    QApplication, QComboBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
+    QLineEdit, QMainWindow, QPushButton, QScrollArea, QSpinBox, QSplitter, QTabWidget,
+    QTextEdit, QVBoxLayout, QWidget,
 )
 
 # --------------------------------------------------------------------------
@@ -66,6 +67,25 @@ CMD_UDP_SEND = "UDP SEND"    # asks the BOARD to send a UDP packet to the PC
 UDP_PC_PORT = 5005       # the PC listens here (the board sends to it)
 UDP_BOARD_PORT = 5006    # the board listens here (the PC sends to it)
 DEFAULT_UDP_PAYLOAD = "L1"
+
+# Image transfer over UDP (see docs/protocol.md): 8-byte big-endian header
+# (frame id, chunk index, chunk count, payload length) + up to IMG_CHUNK image bytes
+CMD_IMG_SEND = "IMG SEND"        # asks the BOARD to send its stored image to the PC
+CMD_IMG_STATUS = "IMG STATUS"    # asks the board to print its image counters on the UART
+IMG_BOARD_PORT = 5020            # the board listens here for image chunks
+IMG_PC_PORT = 5021               # the PC listens here for the board's chunks
+IMG_CHUNK = 1024
+IMG_HEADER = 8
+IMG_TIMEOUT_MS = 1500            # no new chunk for this long -> report what is missing
+IMG_SIZES = [("128 × 128", (128, 128)), ("320 × 240", (320, 240))]
+
+# Image viewer zoom choices: (label, factor); factor 0 = fit to the pane
+ZOOM_CHOICES = [("Fit", 0), ("1×", 1), ("2×", 2), ("3×", 3), ("4×", 4), ("6×", 6), ("8×", 8)]
+# Raw grayscale sizes recognised by their byte count (1 byte per pixel, row by row)
+RAW_SIZES = {
+    64 * 64: (64, 64), 128 * 128: (128, 128), 160 * 120: (160, 120),
+    320 * 240: (320, 240), 640 * 480: (640, 480),
+}
 COLOR_LED_ON = "#34D399"     # green
 COLOR_LED_OFF = "#F87171"    # red
 
@@ -140,6 +160,217 @@ def format_payload(data, limit=64):
     text_part = "".join(chr(b) if 32 <= b < 127 else "." for b in shown)
     more = f" ... (+{len(data) - limit} bytes)" if len(data) > limit else ""
     return f"[{len(data)} B]  {hex_part}{more}  |{text_part}|"
+
+
+def guess_raw_size(nbytes):
+    """(width, height) of a raw 8-bit grayscale image from its byte count, or None."""
+    if nbytes in RAW_SIZES:
+        return RAW_SIZES[nbytes]
+    side = int(round(nbytes ** 0.5))
+    if side > 0 and side * side == nbytes:
+        return side, side
+    return None
+
+
+def fit_scale(avail_w, avail_h, img_w, img_h):
+    """Scale that makes img_w x img_h fit inside avail_w x avail_h (never below 0.05)."""
+    if img_w <= 0 or img_h <= 0:
+        return 1.0
+    return max(0.05, min(avail_w / img_w, avail_h / img_h))
+
+
+def gray_bytes_to_qimage(data, width, height):
+    """QImage (8-bit grayscale) from raw bytes, or None if the size does not match."""
+    if width <= 0 or height <= 0 or len(data) != width * height:
+        return None
+    # .copy() detaches the QImage from `data`, which may be freed afterwards
+    return QImage(bytes(data), width, height, width, QImage.Format.Format_Grayscale8).copy()
+
+
+def load_gray_image(path):
+    """Load a PNG/JPG/BMP or a raw grayscale file as an 8-bit grayscale QImage (None on failure)."""
+    if path.lower().endswith((".raw", ".bin")):
+        with open(path, "rb") as f:
+            data = f.read()
+        size = guess_raw_size(len(data))
+        return gray_bytes_to_qimage(data, *size) if size else None
+    image = QImage(path)
+    if image.isNull():
+        return None
+    return image.convertToFormat(QImage.Format.Format_Grayscale8)
+
+
+class ImagePane(QGroupBox):
+    """One image with zoom. Zoom 0 = fit to the pane; otherwise an integer factor.
+
+    Upscaling uses nearest-neighbour, so every pixel stays a sharp square.
+    """
+
+    def __init__(self, title, color):
+        super().__init__(title)
+        self.base_title = title
+        self.qimage = None
+        self.zoom = 0
+
+        self.label = QLabel("Nothing yet")
+        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label.setStyleSheet(f"color: {COLOR_MUTED};")
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.scroll.setWidget(self.label)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setStyleSheet(f"QGroupBox {{ color: {color}; font-weight: bold; }}")
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.scroll)
+
+    def clear(self, text="Nothing yet"):
+        self.qimage = None
+        self.label.setPixmap(QPixmap())
+        self.label.setText(text)
+        self.setTitle(self.base_title)
+
+    def set_image(self, qimage):
+        self.qimage = qimage
+        self.setTitle(f"{self.base_title}   {qimage.width()}×{qimage.height()}")
+        self.render()
+
+    def set_zoom(self, zoom):
+        self.zoom = zoom
+        policy = (Qt.ScrollBarPolicy.ScrollBarAlwaysOff if zoom == 0
+                  else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.scroll.setHorizontalScrollBarPolicy(policy)
+        self.scroll.setVerticalScrollBarPolicy(policy)
+        self.render()
+
+    def render(self):
+        if self.qimage is None:
+            return
+        w, h = self.qimage.width(), self.qimage.height()
+        if self.zoom == 0:
+            view = self.scroll.viewport().size()
+            scale = fit_scale(view.width() - 6, view.height() - 6, w, h)
+        else:
+            scale = self.zoom
+        mode = (Qt.TransformationMode.FastTransformation if scale >= 1
+                else Qt.TransformationMode.SmoothTransformation)
+        scaled = self.qimage.scaled(
+            max(1, round(w * scale)), max(1, round(h * scale)),
+            Qt.AspectRatioMode.IgnoreAspectRatio, mode)
+        self.label.setPixmap(QPixmap.fromImage(scaled))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.zoom == 0:
+            self.render()
+
+
+def pack_chunk_header(frame_id, index, count, payload_len):
+    """The 8 header bytes, big-endian (network order), as in docs/protocol.md."""
+    return struct.pack(">HHHH", frame_id, index, count, payload_len)
+
+
+def split_into_packets(data, frame_id, chunk=IMG_CHUNK):
+    """Cut an image into UDP payloads: header + up to `chunk` bytes each."""
+    count = (len(data) + chunk - 1) // chunk
+    if count == 0 or count > 0xFFFF:
+        raise ValueError("image size not supported")
+    packets = []
+    for index in range(count):
+        part = data[index * chunk:(index + 1) * chunk]
+        packets.append(pack_chunk_header(frame_id & 0xFFFF, index, count, len(part)) + part)
+    return packets
+
+
+def parse_chunk_packet(packet):
+    """(frame_id, index, count, payload) or None when the packet is malformed.
+
+    Same checks as the firmware: length >= 8, payload_len == length - 8, index < count.
+    """
+    if len(packet) < IMG_HEADER:
+        return None
+    frame_id, index, count, payload_len = struct.unpack(">HHHH", packet[:IMG_HEADER])
+    if payload_len != len(packet) - IMG_HEADER or count == 0 or index >= count:
+        return None
+    return frame_id, index, count, packet[IMG_HEADER:]
+
+
+class FrameAssembler:
+    """Collects the chunks of one frame (any order, duplicates ignored)."""
+
+    def __init__(self, frame_id=None):
+        self.frame_id = frame_id
+        self.count = None
+        self.chunks = {}
+
+    def add(self, frame_id, index, count, payload):
+        """Returns "ok", "dup" (already have it), "stale" (other frame) or "bad"."""
+        if self.frame_id is None:
+            self.frame_id = frame_id
+        if frame_id != self.frame_id:
+            return "stale"
+        if self.count is None:
+            self.count = count
+        elif count != self.count:
+            return "bad"
+        if index in self.chunks:
+            return "dup"
+        self.chunks[index] = payload
+        return "ok"
+
+    @property
+    def complete(self):
+        return self.count is not None and len(self.chunks) == self.count
+
+    def missing(self):
+        if self.count is None:
+            return []
+        return [i for i in range(self.count) if i not in self.chunks]
+
+    def assemble(self):
+        return b"".join(self.chunks[i] for i in range(self.count))
+
+
+def add_constant_saturated(data, value):
+    """What the board should do to every pixel: add `value`, clamp at 255."""
+    if value == 0:
+        return bytes(data)
+    return bytes(data).translate(bytes(min(255, i + value) for i in range(256)))
+
+
+def compare_frames(got, expected, original=None, add=None):
+    """(ok, message) comparing the image that came back with the expected processed one.
+
+    The board changes the pixels on purpose, so "different from the original" is normal.
+    What is checked is whether the result equals the expected one (original + add, capped at 255).
+    """
+    rule = "" if add is None else (
+        "identical to the original" if add == 0 else f"original + {add}, capped at 255")
+    if len(got) != len(expected):
+        return False, f"size differs: got {len(got)} B, expected {len(expected)} B"
+    bad = [i for i, (a, b) in enumerate(zip(got, expected)) if a != b]
+    if not bad:
+        if add is None:
+            return True, "image matches the expected result"
+        return True, f"image matches the expected result ({rule})"
+    first = bad[0]
+    detail = f"got {got[first]}, expected {expected[first]}"
+    if original is not None:
+        detail += f" from original {original[first]}"
+    where = f" ({rule})" if rule else ""
+    return False, (f"{len(bad)} of {len(got)} pixels do not match the expected result{where}; "
+                   f"first at index {first}: {detail}")
+
+
+def qimage_to_gray_bytes(image):
+    """Pixels of a QImage as 8-bit grayscale bytes, row by row, without line padding."""
+    gray = image.convertToFormat(QImage.Format.Format_Grayscale8)
+    width, height, stride = gray.width(), gray.height(), gray.bytesPerLine()
+    bits = gray.constBits()
+    raw = bytes(bits) if not hasattr(bits, "asstring") else bits.asstring(gray.sizeInBytes())
+    return b"".join(raw[y * stride:y * stride + width] for y in range(height))
 
 
 def rx_line_color(line):
@@ -398,6 +629,7 @@ class EthernetMonitorApp(QMainWindow):
 
         self.setWindowTitle("STM32 Ethernet Monitor")
         self.resize(1100, 900)
+        self.setMinimumSize(700, 500)
 
         self.serial_port = None
         self.rx_buffer = ""
@@ -410,11 +642,34 @@ class EthernetMonitorApp(QMainWindow):
         # also sends the PC's packets to the board.
         self.udp_socket = QUdpSocket(self)
 
+        # Image transfer test (second UDP socket, on the image port)
+        self.img_socket = QUdpSocket(self)
+        self.img_source = None          # the image opened by the user
+        self.img_frame_id = 0
+        self.img_assembler = None       # collects the chunks coming back
+        self.img_expected_id = None     # frame id we expect (None: board-initiated frame)
+        self.img_expected = None        # bytes we expect back (None: no comparison)
+        self.img_sent = None            # the original bytes we sent
+        self.img_add = 0                # constant the board should add
+        self.img_size = None            # (w, h) of the frame we sent
+        self.img_tx_packets = []
+        self.img_tx_next = 0
+        self.img_tx_failed = 0
+        self.img_t0 = None
+        self.img_ignored = 0            # stale / malformed packets
+        self.img_tx_timer = QTimer(self)
+        self.img_tx_timer.setTimerType(Qt.TimerType.PreciseTimer)   # a coarse timer can fire only every ~15 ms on Windows
+        self.img_tx_timer.timeout.connect(self.send_next_img_chunk)
+        self.img_rx_timer = QTimer(self)
+        self.img_rx_timer.setSingleShot(True)
+        self.img_rx_timer.timeout.connect(self.img_receive_timeout)
+
         self.setup_ui()
         self.refresh_ports()
         self.set_connected(False)
 
         self.start_udp_listener()
+        self.start_img_listener()
 
         # Poll incoming UART data
         self.timer = QTimer(self)
@@ -430,6 +685,8 @@ class EthernetMonitorApp(QMainWindow):
 
         self.setStyleSheet("""
             QMainWindow { background-color: #151922; }
+            QSplitter::handle { background-color: #2A3140; border-radius: 3px; margin: 2px; }
+            QSplitter::handle:hover { background-color: #4B5878; }
             QWidget {
                 color: #E8ECF2;
                 font-family: Segoe UI;
@@ -595,7 +852,12 @@ class EthernetMonitorApp(QMainWindow):
         control.addWidget(self.stop_pc_button, 1, 3)
         control.addWidget(self.reset_button, 1, 4)
         control.setColumnStretch(4, 1)
-        main_layout.addWidget(control_box)
+        # control box and the ping panels form the top part of the splitter (see below)
+        top_widget = QWidget()
+        top_layout = QVBoxLayout(top_widget)
+        top_layout.setContentsMargins(0, 0, 0, 0)
+        top_layout.setSpacing(14)
+        top_layout.addWidget(control_box)
 
         # The two panels
         panels = QHBoxLayout()
@@ -603,7 +865,7 @@ class EthernetMonitorApp(QMainWindow):
         self.pc_panel = PingPanel("PC → BOARD   (measured by the PC)", COLOR_PC)
         panels.addWidget(self.board_panel)
         panels.addWidget(self.pc_panel)
-        main_layout.addLayout(panels, 3)
+        top_layout.addLayout(panels, 1)
 
         # Tabs: UART log + (future) image viewer
         self.tabs = QTabWidget()
@@ -631,12 +893,91 @@ class EthernetMonitorApp(QMainWindow):
         log_layout.addLayout(cmd_row)
         self.tabs.addTab(log_tab, "UART Log")
 
-        self.image_label = QLabel("Image / telemetry viewer\n\nNothing received yet.")
-        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.image_label.setStyleSheet(f"color: {COLOR_MUTED};")
-        self.tabs.addTab(self.image_label, "Image Viewer")
+        # Image viewer: original (PC) next to processed (from the board), shared zoom
+        self.viewer_tab = QWidget()
+        viewer_layout = QVBoxLayout(self.viewer_tab)
+        bar = QHBoxLayout()
+        self.open_image_button = QPushButton("Open image…")
+        self.open_image_button.setToolTip("PNG / JPG / BMP, or a raw 8-bit grayscale file (.raw / .bin)")
+        self.open_image_button.clicked.connect(self.open_image_file)
+        self.zoom_combo = QComboBox()
+        for label, factor in ZOOM_CHOICES:
+            self.zoom_combo.addItem(label, factor)
+        self.zoom_combo.currentIndexChanged.connect(self.apply_zoom)
+        self.maximize_button = QPushButton("⛶  Maximize viewer")
+        self.maximize_button.setToolTip("Hide the ping section to give the images the whole window")
+        self.maximize_button.setCheckable(True)
+        self.maximize_button.toggled.connect(self.toggle_maximize_viewer)
+        bar.addWidget(self.open_image_button)
+        bar.addWidget(QLabel("Zoom:"))
+        bar.addWidget(self.zoom_combo)
+        bar.addStretch(1)
+        bar.addWidget(self.maximize_button)
+        viewer_layout.addLayout(bar)
 
-        main_layout.addWidget(self.tabs, 2)
+        # UDP image test: PC -> board (and back), or ask the board to send its image
+        bar2 = QHBoxLayout()
+        self.img_send_button = QPushButton("Send image to board")
+        self.img_send_button.setToolTip(
+            f"Cuts the ORIGINAL image into {IMG_CHUNK}-byte chunks and sends them to the "
+            f"board, UDP port {IMG_BOARD_PORT}. The board's chunks are expected on port {IMG_PC_PORT}.")
+        self.img_send_button.clicked.connect(self.send_image_to_board)
+        self.img_size_combo = QComboBox()
+        for label, size in IMG_SIZES:
+            self.img_size_combo.addItem(label, size)
+        self.img_size_combo.setToolTip("The image is scaled to this size before sending")
+        self.img_delay_spin = QSpinBox()
+        self.img_delay_spin.setRange(0, 50)
+        self.img_delay_spin.setValue(1)
+        self.img_delay_spin.setSuffix(" ms")
+        self.img_delay_spin.setToolTip("Pause between two chunks (0 = as fast as the app can)")
+        self.img_add_spin = QSpinBox()
+        self.img_add_spin.setRange(0, 255)
+        self.img_add_spin.setToolTip("Expected processing on the board: add this constant to every "
+                                     "pixel, clamped at 255. 0 = the board just echoes the image.")
+        bar2.addWidget(self.img_send_button)
+        bar2.addWidget(self.img_size_combo)
+        bar2.addWidget(QLabel("Chunk pause:"))
+        bar2.addWidget(self.img_delay_spin)
+        bar2.addWidget(QLabel("Expected: add"))
+        bar2.addWidget(self.img_add_spin)
+        bar2.addStretch(1)
+        self.img_ask_button = QPushButton("Ask board to send its image")
+        self.img_ask_button.setToolTip(f"UART command '{CMD_IMG_SEND}'")
+        self.img_ask_button.clicked.connect(self.ask_board_image)
+        self.img_status_button = QPushButton("Board image status")
+        self.img_status_button.setToolTip(f"UART command '{CMD_IMG_STATUS}'")
+        self.img_status_button.clicked.connect(lambda: self.send_command(CMD_IMG_STATUS))
+        bar2.addWidget(self.img_ask_button)
+        bar2.addWidget(self.img_status_button)
+        viewer_layout.addLayout(bar2)
+
+        self.img_result = QLabel("")
+        self.img_result.setWordWrap(True)
+        viewer_layout.addWidget(self.img_result)
+
+        self.pane_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.pane_splitter.setHandleWidth(10)
+        self.original_pane = ImagePane("ORIGINAL (PC)", COLOR_PC)
+        self.processed_pane = ImagePane("PROCESSED (from the board)", COLOR_BOARD)
+        self.processed_pane.clear("Nothing received yet.")
+        self.original_pane.clear("Open an image to start.")
+        self.pane_splitter.addWidget(self.original_pane)
+        self.pane_splitter.addWidget(self.processed_pane)
+        viewer_layout.addWidget(self.pane_splitter, 1)
+        self.tabs.addTab(self.viewer_tab, "Image Viewer")
+
+        # Drag the handle between the monitoring part and the tabs to resize them.
+        self.splitter = QSplitter(Qt.Orientation.Vertical)
+        self.splitter.setChildrenCollapsible(True)
+        self.splitter.setHandleWidth(10)
+        self.splitter.addWidget(top_widget)
+        self.splitter.addWidget(self.tabs)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 1)
+        self.top_widget = top_widget
+        self.saved_split = None
+        main_layout.addWidget(self.splitter, 1)
 
     def set_connected(self, connected):
         self.connect_button.setEnabled(not connected)
@@ -647,6 +988,8 @@ class EthernetMonitorApp(QMainWindow):
         self.stop_board_button.setEnabled(connected)
         self.led_button.setEnabled(connected)
         self.udp_send_button.setEnabled(connected)
+        self.img_ask_button.setEnabled(connected)
+        self.img_status_button.setEnabled(connected)
         self.cmd_edit.setEnabled(connected)
         self.cmd_send_button.setEnabled(connected)
 
@@ -828,6 +1171,157 @@ class EthernetMonitorApp(QMainWindow):
         else:
             self.log_line(f"UDP send failed: {self.udp_socket.errorString()}", COLOR_BAD)
 
+    # ------------------------------------------------- image transfer over UDP
+    def set_img_result(self, text, color=COLOR_MUTED):
+        self.img_result.setText(text)
+        self.img_result.setStyleSheet(f"color: {color}; font-weight: bold;")
+
+    def start_img_listener(self):
+        if self.img_socket.bind(QHostAddress.SpecialAddress.AnyIPv4, IMG_PC_PORT):
+            self.img_socket.readyRead.connect(self.read_img_udp)
+        else:
+            self.set_img_result(
+                f"Cannot listen on UDP port {IMG_PC_PORT}: {self.img_socket.errorString()}", COLOR_BAD)
+
+    def ask_board_image(self):
+        """Ask the board for the image it stores. The frame id is chosen by the board, so
+        forget the state of any transfer that the PC started."""
+        self.img_expected_id = None
+        self.img_expected = None
+        self.img_size = None
+        self.img_assembler = None
+        self.img_rx_timer.stop()
+        self.processed_pane.clear("Waiting for the board…")
+        self.set_img_result(f"Asked the board for its image ({CMD_IMG_SEND})…")
+        self.send_command(CMD_IMG_SEND)
+
+    def send_image_to_board(self):
+        if self.img_source is None:
+            self.set_img_result("Open an image first (Open image…).", COLOR_WARN)
+            return
+        if self.img_tx_timer.isActive():
+            self.set_img_result("A transfer is still in progress.", COLOR_WARN)
+            return
+        if not self.ip_edit.text().strip():
+            self.set_img_result("Enter the board IP first.", COLOR_WARN)
+            return
+
+        width, height = self.img_size_combo.currentData()
+        image = self.img_source
+        if (image.width(), image.height()) != (width, height):
+            image = image.scaled(width, height, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                 Qt.TransformationMode.SmoothTransformation)
+        data = qimage_to_gray_bytes(image)
+        self.original_pane.set_image(image.convertToFormat(QImage.Format.Format_Grayscale8))
+        self.processed_pane.clear("Waiting for the board…")
+
+        self.img_frame_id = (self.img_frame_id % 0xFFFF) + 1
+        self.img_size = (width, height)
+        self.img_sent = data
+        self.img_add = self.img_add_spin.value()
+        self.img_expected = add_constant_saturated(data, self.img_add)
+        self.img_expected_id = self.img_frame_id
+        self.img_assembler = FrameAssembler(self.img_frame_id)
+        self.img_tx_packets = split_into_packets(data, self.img_frame_id)
+        self.img_tx_next = 0
+        self.img_tx_failed = 0
+        self.img_ignored = 0
+        self.img_t0 = time.monotonic()
+        self.img_rx_timer.stop()
+        self.img_tx_timer.start(self.img_delay_spin.value())
+        self.set_img_result(f"Frame {self.img_frame_id}: sending {len(self.img_tx_packets)} chunks "
+                            f"({len(data)} bytes)…")
+        self.log_line(f"frame {self.img_frame_id}: {len(data)} B in {len(self.img_tx_packets)} chunks "
+                      f"to {self.ip_edit.text().strip()}:{IMG_BOARD_PORT}", COLOR_TX, tag="IMG TX →  ")
+
+    def send_next_img_chunk(self):
+        if self.img_tx_next >= len(self.img_tx_packets):
+            self.img_tx_timer.stop()
+            self.img_rx_timer.start(IMG_TIMEOUT_MS)
+            return
+        packet = self.img_tx_packets[self.img_tx_next]
+        sent = self.img_socket.writeDatagram(
+            packet, QHostAddress(self.ip_edit.text().strip()), IMG_BOARD_PORT)
+        if sent != len(packet):
+            self.img_tx_failed += 1
+        self.img_tx_next += 1
+        if self.img_tx_next >= len(self.img_tx_packets):
+            self.img_tx_timer.stop()
+            self.img_rx_timer.start(IMG_TIMEOUT_MS)
+
+    def read_img_udp(self):
+        while self.img_socket.hasPendingDatagrams():
+            packet = bytes(self.img_socket.receiveDatagram().data())
+            parsed = parse_chunk_packet(packet)
+            if parsed is None:
+                self.img_ignored += 1
+                continue
+            frame_id, index, count, payload = parsed
+
+            asm = self.img_assembler
+            if self.img_expected_id is None and (asm is None or asm.complete
+                                                 or asm.frame_id != frame_id):
+                # a frame the board started itself: the newest frame wins
+                asm = self.img_assembler = FrameAssembler(frame_id)
+                self.img_t0 = time.monotonic()
+                self.img_ignored = 0
+            elif asm is None:
+                self.img_ignored += 1
+                continue
+
+            status = asm.add(frame_id, index, count, payload)
+            if status in ("stale", "bad"):
+                self.img_ignored += 1
+                continue
+            if status == "dup":          # a repeated chunk changes nothing
+                continue
+            self.img_rx_timer.start(IMG_TIMEOUT_MS)
+            if asm.complete:
+                self.finish_image_receive()
+
+    def finish_image_receive(self):
+        self.img_rx_timer.stop()
+        asm = self.img_assembler
+        data = asm.assemble()
+        elapsed = max(time.monotonic() - self.img_t0, 1e-6)
+        size = self.img_size if self.img_expected is not None else guess_raw_size(len(data))
+        if size is None or size[0] * size[1] != len(data):
+            self.set_img_result(f"Frame {asm.frame_id} received ({len(data)} B) but its size "
+                                "is unknown, cannot display it.", COLOR_WARN)
+            return
+        self.show_processed_gray(data, *size)
+
+        rate = len(data) / 1024 / elapsed
+        summary = (f"frame {asm.frame_id}: {asm.count} chunks, {len(data)} B, "
+                   f"{elapsed * 1000:.0f} ms ({rate:.0f} KB/s)")
+        if self.img_ignored:
+            summary += f", {self.img_ignored} packets ignored"
+        if self.img_expected is None:
+            self.set_img_result("✔ " + summary, COLOR_LED_ON)
+            self.log_line(summary, COLOR_BOARD, tag="IMG RX ←  ")
+            return
+        ok, message = compare_frames(data, self.img_expected, self.img_sent, self.img_add)
+        self.set_img_result(("✔ " if ok else "✘ ") + summary + " — " + message,
+                            COLOR_LED_ON if ok else COLOR_BAD)
+        self.log_line(summary + " — " + message, COLOR_BOARD if ok else COLOR_BAD, tag="IMG RX ←  ")
+
+    def img_receive_timeout(self):
+        asm = self.img_assembler
+        if asm is None or asm.complete:
+            return
+        if not asm.chunks:
+            text = (f"✘ No reply from the board within {IMG_TIMEOUT_MS} ms "
+                    f"(is the image port {IMG_BOARD_PORT} handled, and is {IMG_PC_PORT} free?)")
+        else:
+            missing = asm.missing()
+            shown = ", ".join(str(i) for i in missing[:12]) + (" …" if len(missing) > 12 else "")
+            text = (f"✘ Frame {asm.frame_id} incomplete: {len(asm.chunks)} of {asm.count} chunks "
+                    f"({len(missing) * 100 // asm.count}% lost). Missing: {shown}")
+        if self.img_tx_failed:
+            text += f"  ({self.img_tx_failed} chunks could not be sent)"
+        self.set_img_result(text, COLOR_BAD)
+        self.log_line(text, COLOR_BAD, tag="IMG RX ←  ")
+
     # ----------------------------------------------------- PC -> board ping
     def start_pc_ping(self):
         if not self.ip_edit.text().strip():
@@ -898,23 +1392,70 @@ class EthernetMonitorApp(QMainWindow):
         self.board_panel.reset()
         self.pc_panel.reset()
 
+    # ------------------------------------------------------------ image viewer
+    def toggle_maximize_viewer(self, maximized):
+        """Collapse the ping section so the viewer gets the whole window, or restore it."""
+        if maximized:
+            self.saved_split = self.splitter.sizes()
+            total = sum(self.saved_split)
+            self.splitter.setSizes([0, total])
+            self.tabs.setCurrentWidget(self.viewer_tab)
+            self.maximize_button.setText("⛶  Restore layout")
+        else:
+            if self.saved_split and sum(self.saved_split[:1]) > 0:
+                self.splitter.setSizes(self.saved_split)
+            else:
+                total = sum(self.splitter.sizes())
+                self.splitter.setSizes([total // 2, total - total // 2])
+            self.maximize_button.setText("⛶  Maximize viewer")
+
+    def apply_zoom(self):
+        factor = self.zoom_combo.currentData()
+        self.original_pane.set_zoom(factor)
+        self.processed_pane.set_zoom(factor)
+
+    def open_image_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open image", "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.raw *.bin);;All files (*)")
+        if not path:
+            return
+        try:
+            image = load_gray_image(path)
+        except OSError as error:
+            self.log_line(f"Cannot read {path}: {error}", COLOR_BAD)
+            return
+        if image is None:
+            self.log_line(f"Cannot open {path} (unknown format or raw size).", COLOR_BAD)
+            return
+        self.img_source = image
+        self.original_pane.set_image(image)
+        self.log_line(f"Opened {path}  ({image.width()}x{image.height()}, "
+                      f"{image.width() * image.height()} bytes as grayscale)")
+        self.tabs.setCurrentWidget(self.viewer_tab)
+
+    def show_processed_gray(self, data, width, height):
+        """Show an 8-bit grayscale frame that came back from the board."""
+        image = gray_bytes_to_qimage(data, width, height)
+        if image is None:
+            self.log_line(f"Bad processed image: {len(data)} bytes for {width}x{height}.", COLOR_BAD)
+            return
+        self.processed_pane.set_image(image)
+
     def show_image(self, jpeg_bytes):
-        """Hook for later: show a received JPEG in the Image Viewer tab."""
-        pixmap = QPixmap()
-        if pixmap.loadFromData(jpeg_bytes):
-            self.image_label.setPixmap(
-                pixmap.scaled(
-                    self.image_label.size(),
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
-            self.tabs.setCurrentWidget(self.image_label)
+        """Show a received PNG/JPEG in the 'processed' pane."""
+        image = QImage()
+        if image.loadFromData(jpeg_bytes):
+            self.processed_pane.set_image(image.convertToFormat(QImage.Format.Format_Grayscale8))
+            self.tabs.setCurrentWidget(self.viewer_tab)
 
     def closeEvent(self, event):
         self.stop_pc_ping()
         self.disconnect_serial()
         self.udp_socket.close()
+        self.img_tx_timer.stop()
+        self.img_rx_timer.stop()
+        self.img_socket.close()
         event.accept()
 
 

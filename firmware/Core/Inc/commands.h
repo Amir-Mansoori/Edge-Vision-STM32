@@ -15,7 +15,6 @@ typedef struct{
 } cmd_entry;
 
 void commands_init(void);
-static void reply(const char *text);
 void on_udp_received(const uint8_t *data, uint16_t len);
 void udp_send_ON(void);
 void commands_execute(const char *line);
