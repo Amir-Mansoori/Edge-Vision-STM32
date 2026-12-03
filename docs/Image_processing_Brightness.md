@@ -201,5 +201,5 @@ is an error.
 4. Expect a green result: `frame N: 16 chunks, 16384 B, ... ms - image matches the expected result`.
 5. A larger constant (for example 50) makes the brightness change obvious to the eye.
 ### Result on the board
-![Increasing Brightness of an image using Nucleo board](docs/image_add.png)
+![Increasing Brightness of an image using Nucleo board](image_add.png)
 
