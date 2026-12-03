@@ -125,12 +125,14 @@ area would turn dark. Clamping to 255 keeps it white.
 ### 6.2 Implementation
 
 ```c
-void image_add_pixels(const uint8_t *data, uint16_t len, uint8_t add_val, uint8_t *dout)
-{
-    for (uint16_t i = 0; i < len; i++) {
-        uint16_t sum = (uint16_t)data[i] + add_val;   /* 16 bits: no wrap */
-        dout[i] = (sum > 255) ? 255 : (uint8_t)sum;
-    }
+void image_add_pixels(const uint8_t *data, uint16_t len, uint8_t add_val, uint8_t *dout){
+	for(uint16_t i=0; i < len; i++){
+		if((uint16_t)(data[i])+(uint16_t)(add_val) > 255){
+			dout[i] = 255;
+		} else{
+			dout[i] = data[i] + add_val;
+		}
+	}
 }
 ```
 
@@ -206,28 +208,8 @@ python fake_board.py --add 10
 python fake_board.py --add 10 --drop 3,7      # simulate lost chunks
 ```
 
-### What the first run showed
+### Result on the board
+
 
 - The echo path worked: 16 chunks, 16384 bytes, 32 ms (about 505 KB/s) with a 1 ms chunk pause.
-- The first 821 pixels matched, which proved header parsing and chunk offsets were correct.
-- Bright pixels were wrong: the rim of the cup turned black. Cause: the saturation test read the
-  output buffer (`dout[i]`) instead of the input (`data[i]`), so it tested leftover data from a previous chunk.
-- Fix: read from `data[i]`, add in 16 bits, clamp, then write once (section 6.2).
 
-Lesson: a pass that "works" on dark pixels can hide a saturation bug. Test images should contain both
-very dark and very bright areas.
-
-## 10. Limits and next steps
-
-- UDP has no delivery guarantee. The app detects missing chunks, but the board does not retransmit yet. A
-  retry or acknowledgement scheme can be built on the frame ID and chunk index.
-- The firmware currently replies per chunk. A later version keeps a complete frame in the frame buffer,
-  sets a "frame complete" flag, processes the whole frame, and sends it with a paced poll function
-  (one chunk per main-loop pass, retry on `ERR_MEM`).
-- Size: 320 x 240 needs a frame buffer of at least 76 800 bytes. Check the linker map: the fixed lwIP heap
-  address (`LWIP_RAM_HEAP_POINTER 0x20048000`) must not overlap `.bss`. The DTCM RAM is not reachable by
-  the Ethernet DMA, so network buffers must stay in SRAM1.
-- Sizing lwIP: `MEM_SIZE` (16384 here) feeds the TX pbufs, and `PBUF_POOL_SIZE` plus the Ethernet RX
-  descriptor count limit how many chunks can arrive in a burst.
-- UART commands `IMG STATUS` and `IMG SEND` are planned, so the board can report counters and push its own image.
-- The processing function can be swapped for a threshold, a blur or a convolution without changing the transport.
