@@ -18,9 +18,13 @@ accepts "\r" or "\n").  The board answers with one text line per event.  The
 Requires:  pip install PySide6 pyserial
 """
 
+import csv
 import html
+import math
+import os
 import platform
 import re
+import statistics
 import struct
 import sys
 import time
@@ -76,6 +80,8 @@ IMG_BOARD_PORT = 5020            # the board listens here for image chunks
 IMG_PC_PORT = 5021               # the PC listens here for the board's chunks
 IMG_CHUNK = 1024
 IMG_HEADER = 8
+BENCH_GAP_MS = 100               # pause between two benchmark runs
+BENCH_DIR_NAME = "benchmarks"      # CSV files are saved in this folder next to the app
 IMG_TIMEOUT_MS = 1500            # no new chunk for this long -> report what is missing
 IMG_SIZES = [("128 × 128", (128, 128)), ("320 × 240", (320, 240))]
 
@@ -362,6 +368,62 @@ def compare_frames(got, expected, original=None, add=None):
     where = f" ({rule})" if rule else ""
     return False, (f"{len(bad)} of {len(got)} pixels do not match the expected result{where}; "
                    f"first at index {first}: {detail}")
+
+
+def percentile(ascending, fraction):
+    """Nearest-rank percentile of an ascending list (fraction 0..1); None if the list is empty."""
+    if not ascending:
+        return None
+    rank = max(1, math.ceil(fraction * len(ascending)))
+    return ascending[rank - 1]
+
+
+def latency_stats(values):
+    """n / min / median / mean / p95 / max of a list of numbers, or None if there are none."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    return {"n": len(ordered), "min": ordered[0], "median": statistics.median(ordered),
+            "mean": statistics.fmean(ordered), "p95": percentile(ordered, 0.95), "max": ordered[-1]}
+
+
+def format_stats(label, stats, unit="ms", digits=2):
+    if stats is None:
+        return f"{label}: no data"
+    f = f"{{:.{digits}f}}"
+    parts = "  ".join(f"{name} {f.format(stats[name])}" for name in ("min", "median", "mean", "p95", "max"))
+    return f"{label}: {parts} {unit}  (n={stats['n']})"
+
+
+def bench_summary_text(rows, rtts, info):
+    """Multi-line summary of a benchmark: rows = one dict per run, rtts = per-chunk round trips in ms."""
+    complete = [r for r in rows if r["complete"]]
+    wrong = [r for r in complete if not r["match"]]
+    incomplete = len(rows) - len(complete)
+    frame_ms = [r["frame_ms"] for r in complete if r["frame_ms"] is not None]
+    kbps = [info["bytes"] / 1024.0 / (ms / 1000.0) for ms in frame_ms if ms > 0]
+    lines = [
+        f"{len(rows)} runs, {info['width']}x{info['height']} ({info['bytes']} B, {info['chunks']} chunks), "
+        f"chunk pause {info['pause_ms']} ms, expected add {info['add']}",
+        f"Frames: {len(complete) - len(wrong)} OK, {len(wrong)} wrong pixels, {incomplete} incomplete",
+        format_stats("Frame time (first chunk sent to last reply received)", latency_stats(frame_ms), "ms", 1),
+        format_stats("Chunk round trip (chunk sent to its reply received)", latency_stats(rtts), "ms", 2),
+        format_stats("Image throughput", latency_stats(kbps), "KB/s", 0),
+    ]
+    return "\n".join(lines)
+
+
+BENCH_FIELDS = ["run", "complete", "match", "frame_ms", "send_ms", "chunks_received",
+                "chunks_expected", "rtt_min_ms", "rtt_median_ms", "rtt_max_ms"]
+
+
+def write_bench_csv(path, rows):
+    """One line per run; empty cells where a value does not exist."""
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=BENCH_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({k: ("" if row.get(k) is None else row[k]) for k in BENCH_FIELDS})
 
 
 def qimage_to_gray_bytes(image):
@@ -657,6 +719,14 @@ class EthernetMonitorApp(QMainWindow):
         self.img_tx_failed = 0
         self.img_t0 = None
         self.img_ignored = 0            # stale / malformed packets
+        self.img_tx_times = {}          # chunk index -> when it was sent (perf_counter)
+        self.img_rx_times = {}          # chunk index -> when its reply arrived
+        self.img_send_done = None       # when the last chunk was sent
+        self.bench_active = False
+        self.bench_total = 0
+        self.bench_rows = []            # one dict per run
+        self.bench_rtts = []            # every chunk round trip, in ms
+        self.bench_info = {}
         self.img_tx_timer = QTimer(self)
         self.img_tx_timer.setTimerType(Qt.TimerType.PreciseTimer)   # a coarse timer can fire only every ~15 ms on Windows
         self.img_tx_timer.timeout.connect(self.send_next_img_chunk)
@@ -952,6 +1022,24 @@ class EthernetMonitorApp(QMainWindow):
         bar2.addWidget(self.img_status_button)
         viewer_layout.addLayout(bar2)
 
+        # Benchmark: repeat the image round trip and measure it
+        bar3 = QHBoxLayout()
+        self.bench_runs_spin = QSpinBox()
+        self.bench_runs_spin.setRange(1, 1000)
+        self.bench_runs_spin.setValue(20)
+        self.bench_runs_spin.setSuffix(" runs")
+        self.bench_button = QPushButton("Run benchmark")
+        self.bench_button.setToolTip(
+            "Sends the image to the board again and again with the current size, chunk pause and "
+            "expected add. Measures the frame time and every chunk's round trip, and saves a CSV "
+            f"file in the '{BENCH_DIR_NAME}' folder next to the app.")
+        self.bench_button.clicked.connect(self.toggle_benchmark)
+        bar3.addWidget(QLabel("Benchmark:"))
+        bar3.addWidget(self.bench_runs_spin)
+        bar3.addWidget(self.bench_button)
+        bar3.addStretch(1)
+        viewer_layout.addLayout(bar3)
+
         self.img_result = QLabel("")
         self.img_result.setWordWrap(True)
         viewer_layout.addWidget(self.img_result)
@@ -1198,13 +1286,13 @@ class EthernetMonitorApp(QMainWindow):
     def send_image_to_board(self):
         if self.img_source is None:
             self.set_img_result("Open an image first (Open image…).", COLOR_WARN)
-            return
+            return False
         if self.img_tx_timer.isActive():
             self.set_img_result("A transfer is still in progress.", COLOR_WARN)
-            return
+            return False
         if not self.ip_edit.text().strip():
             self.set_img_result("Enter the board IP first.", COLOR_WARN)
-            return
+            return False
 
         width, height = self.img_size_combo.currentData()
         image = self.img_source
@@ -1226,13 +1314,17 @@ class EthernetMonitorApp(QMainWindow):
         self.img_tx_next = 0
         self.img_tx_failed = 0
         self.img_ignored = 0
-        self.img_t0 = time.monotonic()
+        self.img_tx_times = {}
+        self.img_rx_times = {}
+        self.img_send_done = None
+        self.img_t0 = time.perf_counter()
         self.img_rx_timer.stop()
         self.img_tx_timer.start(self.img_delay_spin.value())
         self.set_img_result(f"Frame {self.img_frame_id}: sending {len(self.img_tx_packets)} chunks "
                             f"({len(data)} bytes)…")
         self.log_line(f"frame {self.img_frame_id}: {len(data)} B in {len(self.img_tx_packets)} chunks "
                       f"to {self.ip_edit.text().strip()}:{IMG_BOARD_PORT}", COLOR_TX, tag="IMG TX →  ")
+        return True
 
     def send_next_img_chunk(self):
         if self.img_tx_next >= len(self.img_tx_packets):
@@ -1240,18 +1332,24 @@ class EthernetMonitorApp(QMainWindow):
             self.img_rx_timer.start(IMG_TIMEOUT_MS)
             return
         packet = self.img_tx_packets[self.img_tx_next]
+        now = time.perf_counter()
+        if self.img_tx_next == 0:
+            self.img_t0 = now           # the clock starts when the first chunk really leaves
+        self.img_tx_times[self.img_tx_next] = now
         sent = self.img_socket.writeDatagram(
             packet, QHostAddress(self.ip_edit.text().strip()), IMG_BOARD_PORT)
         if sent != len(packet):
             self.img_tx_failed += 1
         self.img_tx_next += 1
         if self.img_tx_next >= len(self.img_tx_packets):
+            self.img_send_done = time.perf_counter()
             self.img_tx_timer.stop()
             self.img_rx_timer.start(IMG_TIMEOUT_MS)
 
     def read_img_udp(self):
         while self.img_socket.hasPendingDatagrams():
             packet = bytes(self.img_socket.receiveDatagram().data())
+            t_rx = time.perf_counter()
             parsed = parse_chunk_packet(packet)
             if parsed is None:
                 self.img_ignored += 1
@@ -1263,7 +1361,7 @@ class EthernetMonitorApp(QMainWindow):
                                                  or asm.frame_id != frame_id):
                 # a frame the board started itself: the newest frame wins
                 asm = self.img_assembler = FrameAssembler(frame_id)
-                self.img_t0 = time.monotonic()
+                self.img_t0 = t_rx
                 self.img_ignored = 0
             elif asm is None:
                 self.img_ignored += 1
@@ -1275,6 +1373,7 @@ class EthernetMonitorApp(QMainWindow):
                 continue
             if status == "dup":          # a repeated chunk changes nothing
                 continue
+            self.img_rx_times.setdefault(index, t_rx)
             self.img_rx_timer.start(IMG_TIMEOUT_MS)
             if asm.complete:
                 self.finish_image_receive()
@@ -1283,7 +1382,7 @@ class EthernetMonitorApp(QMainWindow):
         self.img_rx_timer.stop()
         asm = self.img_assembler
         data = asm.assemble()
-        elapsed = max(time.monotonic() - self.img_t0, 1e-6)
+        elapsed = max(time.perf_counter() - self.img_t0, 1e-6)
         size = self.img_size if self.img_expected is not None else guess_raw_size(len(data))
         if size is None or size[0] * size[1] != len(data):
             self.set_img_result(f"Frame {asm.frame_id} received ({len(data)} B) but its size "
@@ -1304,6 +1403,7 @@ class EthernetMonitorApp(QMainWindow):
         self.set_img_result(("✔ " if ok else "✘ ") + summary + " — " + message,
                             COLOR_LED_ON if ok else COLOR_BAD)
         self.log_line(summary + " — " + message, COLOR_BOARD if ok else COLOR_BAD, tag="IMG RX ←  ")
+        self.bench_record(True, ok, elapsed * 1000.0)
 
     def img_receive_timeout(self):
         asm = self.img_assembler
@@ -1321,6 +1421,92 @@ class EthernetMonitorApp(QMainWindow):
             text += f"  ({self.img_tx_failed} chunks could not be sent)"
         self.set_img_result(text, COLOR_BAD)
         self.log_line(text, COLOR_BAD, tag="IMG RX ←  ")
+        self.bench_record(False, False, None)
+
+    # ------------------------------------------------------------ benchmark
+    def toggle_benchmark(self):
+        if self.bench_active:
+            self.img_tx_timer.stop()
+            self.img_rx_timer.stop()
+            self.finish_benchmark(stopped=True)
+            return
+        if self.img_source is None:
+            self.set_img_result("Open an image first (Open image…).", COLOR_WARN)
+            return
+        if self.img_tx_timer.isActive():
+            self.set_img_result("A transfer is still in progress.", COLOR_WARN)
+            return
+        width, height = self.img_size_combo.currentData()
+        self.bench_total = self.bench_runs_spin.value()
+        self.bench_rows = []
+        self.bench_rtts = []
+        self.bench_info = {"width": width, "height": height, "bytes": width * height,
+                           "chunks": (width * height + IMG_CHUNK - 1) // IMG_CHUNK,
+                           "pause_ms": self.img_delay_spin.value(), "add": self.img_add_spin.value()}
+        self.bench_active = True
+        self.bench_button.setText("Stop benchmark")
+        self.log_line(f"benchmark started: {self.bench_total} runs", COLOR_TX, tag="BENCH    ")
+        self.start_bench_run()
+
+    def start_bench_run(self):
+        if not self.bench_active:
+            return
+        if not self.send_image_to_board():
+            self.finish_benchmark(stopped=True)
+
+    def bench_record(self, complete, match, frame_ms):
+        """Called when a frame is complete or has timed out; stores the run and starts the next."""
+        if not self.bench_active:
+            return
+        rtts = [(self.img_rx_times[i] - self.img_tx_times[i]) * 1000.0
+                for i in sorted(self.img_rx_times) if i in self.img_tx_times]
+        send_ms = None
+        if self.img_send_done is not None and self.img_t0 is not None:
+            send_ms = (self.img_send_done - self.img_t0) * 1000.0
+        stats = latency_stats(rtts)
+        self.bench_rows.append({
+            "run": len(self.bench_rows) + 1, "complete": complete, "match": match,
+            "frame_ms": None if frame_ms is None else round(frame_ms, 3),
+            "send_ms": None if send_ms is None else round(send_ms, 3),
+            "chunks_received": len(self.img_rx_times), "chunks_expected": len(self.img_tx_packets),
+            "rtt_min_ms": None if stats is None else round(stats["min"], 3),
+            "rtt_median_ms": None if stats is None else round(stats["median"], 3),
+            "rtt_max_ms": None if stats is None else round(stats["max"], 3)})
+        self.bench_rtts.extend(rtts)
+        done = len(self.bench_rows)
+        if done >= self.bench_total:
+            self.finish_benchmark()
+        else:
+            self.set_img_result(f"Benchmark: run {done} of {self.bench_total}…")
+            QTimer.singleShot(BENCH_GAP_MS, self.start_bench_run)
+
+    def finish_benchmark(self, stopped=False):
+        self.bench_active = False
+        self.bench_button.setText("Run benchmark")
+        rows = self.bench_rows
+        if not rows:
+            self.set_img_result("Benchmark stopped before the first run finished.", COLOR_WARN)
+            return
+        for line in bench_summary_text(rows, self.bench_rtts, self.bench_info).splitlines():
+            self.log_line(line, COLOR_BOARD, tag="BENCH    ")
+        try:
+            folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), BENCH_DIR_NAME)
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, f"bench_{datetime.now():%Y%m%d_%H%M%S}.csv")
+            write_bench_csv(path, rows)
+            self.log_line(f"saved {path}", COLOR_MUTED, tag="BENCH    ")
+        except OSError as error:
+            self.log_line(f"Cannot save the CSV file: {error}", COLOR_BAD, tag="BENCH    ")
+        good = [r for r in rows if r["complete"] and r["match"]]
+        frame_stats = latency_stats([r["frame_ms"] for r in rows if r["complete"] and r["frame_ms"] is not None])
+        rtt_stats = latency_stats(self.bench_rtts)
+        text = f"{'Benchmark stopped' if stopped else 'Benchmark done'}: {len(good)} of {len(rows)} frames OK"
+        if frame_stats:
+            text += f", frame median {frame_stats['median']:.1f} ms"
+        if rtt_stats:
+            text += f", chunk round trip median {rtt_stats['median']:.2f} ms (p95 {rtt_stats['p95']:.2f} ms)"
+        self.set_img_result(("✔ " if len(good) == len(rows) else "✘ ") + text,
+                            COLOR_LED_ON if len(good) == len(rows) else COLOR_BAD)
 
     # ----------------------------------------------------- PC -> board ping
     def start_pc_ping(self):
@@ -1453,6 +1639,7 @@ class EthernetMonitorApp(QMainWindow):
         self.stop_pc_ping()
         self.disconnect_serial()
         self.udp_socket.close()
+        self.bench_active = False
         self.img_tx_timer.stop()
         self.img_rx_timer.stop()
         self.img_socket.close()
