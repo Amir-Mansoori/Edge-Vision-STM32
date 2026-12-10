@@ -8,7 +8,9 @@
 #ifndef INC_COMMANDS_H_
 #define INC_COMMANDS_H_
 #include "uart_rx.h"
-
+#ifdef __cplusplus
+extern "C" {
+#endif
 typedef struct{
 	const char *name;
 	void (*handler)(const char *args);
@@ -23,5 +25,7 @@ void cmd_udp_send(const char *args);
 void cmd_led_off(const char *args);
 void cmd_ping_start(const char *args);
 void cmd_ping_stop(const char *args);
-
+#ifdef __cplusplus
+}
+#endif
 #endif /* INC_COMMANDS_H_ */

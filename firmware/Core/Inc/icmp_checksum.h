@@ -9,7 +9,9 @@
 #define INC_ICMP_CHECKSUM_H_
 #include <stdint.h>
 #include <stdbool.h>
-
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /**
  * @brief  Compute the 16-bit Internet checksum of a buffer.
@@ -24,5 +26,7 @@
  *         lwip_htons(icmp_checksum(...)) == inet_chksum(...).
  */
 uint16_t icmp_checksum(const uint8_t *data, int length);
-
+#ifdef __cplusplus
+}
+#endif
 #endif /* INC_ICMP_CHECKSUM_H_ */
