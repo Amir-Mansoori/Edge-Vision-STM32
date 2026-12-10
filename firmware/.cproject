@@ -287,11 +287,25 @@
 	</storageModule>
 	<storageModule moduleId="scannerConfiguration">
 		<autodiscovery enabled="true" problemReportingEnabled="true" selectedProfileId=""/>
+		<scannerConfigBuildInfo instanceId="com.st.stm32cube.ide.mcu.gnu.managedbuild.config.exe.debug.387587834;com.st.stm32cube.ide.mcu.gnu.managedbuild.config.exe.debug.387587834.;com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.cpp.compiler.1024386376;com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.cpp.compiler.input.cpp.569581556">
+			<autodiscovery enabled="true" problemReportingEnabled="true" selectedProfileId=""/>
+		</scannerConfigBuildInfo>
 		<scannerConfigBuildInfo instanceId="com.st.stm32cube.ide.mcu.gnu.managedbuild.config.exe.release.1188723179;com.st.stm32cube.ide.mcu.gnu.managedbuild.config.exe.release.1188723179.;com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.c.compiler.2126718455;com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.c.compiler.input.c.931796562">
 			<autodiscovery enabled="false" problemReportingEnabled="true" selectedProfileId=""/>
 		</scannerConfigBuildInfo>
 		<scannerConfigBuildInfo instanceId="com.st.stm32cube.ide.mcu.gnu.managedbuild.config.exe.debug.387587834;com.st.stm32cube.ide.mcu.gnu.managedbuild.config.exe.debug.387587834.;com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.c.compiler.1551548328;com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.c.compiler.input.c.1691372790">
 			<autodiscovery enabled="false" problemReportingEnabled="true" selectedProfileId=""/>
 		</scannerConfigBuildInfo>
+		<scannerConfigBuildInfo instanceId="com.st.stm32cube.ide.mcu.gnu.managedbuild.config.exe.release.1188723179;com.st.stm32cube.ide.mcu.gnu.managedbuild.config.exe.release.1188723179.;com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.cpp.compiler.1926618652;com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.cpp.compiler.input.cpp.351420850">
+			<autodiscovery enabled="true" problemReportingEnabled="true" selectedProfileId=""/>
+		</scannerConfigBuildInfo>
+	</storageModule>
+	<storageModule moduleId="refreshScope" versionNumber="2">
+		<configuration configurationName="Debug">
+			<resource resourceType="PROJECT" workspacePath="/Hello_World"/>
+		</configuration>
+		<configuration configurationName="Release">
+			<resource resourceType="PROJECT" workspacePath="/Hello_World"/>
+		</configuration>
 	</storageModule>
 </cproject>
