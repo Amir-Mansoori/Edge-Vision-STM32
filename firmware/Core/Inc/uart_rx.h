@@ -11,6 +11,9 @@
 #include "main.h"
 #define RING_BUF_MAX 128
 #define LINE_BUF_MAX 128
+#ifdef __cplusplus
+extern "C" {
+#endif
 typedef enum {
 	R_OK,
 	R_Empty,
@@ -50,5 +53,7 @@ void line_buf_clear(line_buf *buffer);
 
 void uart_rx_init(void);
 void uart_rx_process(void);
-
+#ifdef __cplusplus
+}
+#endif
 #endif /* INC_UART_RX_H_ */

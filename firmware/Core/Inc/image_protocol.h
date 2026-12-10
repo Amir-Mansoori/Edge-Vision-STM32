@@ -13,6 +13,9 @@
 #define MAX_IMAGE_SIZE 16384
 #define CHUNK_SIZE 1024
 #define HEADER_SIZE 8
+#ifdef __cplusplus
+extern "C" {
+#endif
 typedef struct{
 	uint16_t frame_id;
 	uint16_t chnk_indx;
@@ -26,6 +29,8 @@ void image_proto_init(void);
 //void image_proto_poll(void);
 void image_proto_parser(const uint8_t *data,image_header_t *img_header);
 
-
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* INC_IMAGE_PROTOCOL_H_ */

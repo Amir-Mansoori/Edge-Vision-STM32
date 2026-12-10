@@ -13,13 +13,14 @@
 
 #ifndef PING_H
 #define PING_H
-
 #include <stdint.h>
 #include "lwip/ip_addr.h"
 
 /** IP address of the PC that the board pings. Must be on the board's subnet. */
 #define HOST_IP "192.168.1.100"
-
+#ifdef __cplusplus
+extern "C" {
+#endif
 /**
  * @brief Create the raw ICMP PCB and register the receive callback.
  * @note  Call once, after MX_LWIP_Init() (lwIP must already be running).
@@ -43,4 +44,7 @@ void ping_stop();
  * @note  Call from the main loop, next to MX_LWIP_Process().
  */
 void ping_poll(void);
+#ifdef __cplusplus
+}
+#endif
 #endif

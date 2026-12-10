@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "app.h"
 #include "lwip.h"
 
 /* Private includes ----------------------------------------------------------*/
@@ -111,29 +112,23 @@ int main(void)
   MX_USB_OTG_FS_PCD_Init();
   MX_LWIP_Init();
   /* USER CODE BEGIN 2 */
-  /* Must come after MX_LWIP_Init(): it creates a PCB, which needs lwIP running. */
-  ping_init();
-  udp_transfer_init();
-  commands_init();
-  image_transfer_init();
-  image_proto_init();
+//  /* Must come after MX_LWIP_Init(): it creates a PCB, which needs lwIP running. */
+//  ping_init();
+//  udp_transfer_init();
+//  commands_init();
+//  image_transfer_init();
+//  image_proto_init();
 
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-   uart_rx_init();
+//   uart_rx_init();
+   /* USER CODE END WHILE */
 
-  while (1)
-  {
-    /* USER CODE END WHILE */
-
-    /* USER CODE BEGIN 3 */
-	  uart_rx_process();
-	  MX_LWIP_Process();
-	  ping_poll();
-
-    }
+   /* USER CODE BEGIN 3 */
+   app_init();
+   app_main();
   /* USER CODE END 3 */
 }
 
